@@ -8,27 +8,30 @@ export default function SessionControl() {
   const { status, setStatus } = useSessionStore();
   const [label, setLabel] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error,setError] = useState("");
 
   async function handleStart() {
+    setError("");
     setBusy(true);
     try {
       const s = await sessionStart(label.trim() || undefined);
       setStatus(s);
       setLabel("");
-    } catch {
-      // Connection may be offline; keep the panel responsive.
+    } catch(e) {
+      setError((e as Error).message);
     } finally {
       setBusy(false);
     }
   }
 
   async function handleStop() {
+    setError("");
     setBusy(true);
     try {
       const s = await sessionStop();
       setStatus(s);
-    } catch {
-      // Connection may be offline; keep the panel responsive.
+    } catch(e) {
+      setError((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -59,6 +62,7 @@ export default function SessionControl() {
       </div>
 
       <div className="flex flex-col gap-2 p-2.5">
+        {error && <p role="alert" className="text-xs text-red-400 break-all">{error}</p>}
         {status.recording && sessionName && (
           <div className="truncate border border-white/10 bg-[#1a1a1a] px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-[1px] text-[#6b6b6b]">
             {sessionName}

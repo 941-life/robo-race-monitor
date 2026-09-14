@@ -9,12 +9,13 @@ import {
   ReferenceLine,
 } from "recharts";
 import { useTimeSeriesStore, type Point } from "@/lib/store/timeseries";
+import { useTopicVal } from "@/lib/store/topics";
 
 const TOPICS = [
   { key: "/cross_track_error",  label: "CTE",       color: "#1c69d4" },
-  { key: "/steer_deg",          label: "Steer",     color: "#0fa336" },
-  { key: "/target_vel",         label: "Target V",  color: "#f4b400" },
-  { key: "/current_vel_print",  label: "Current V", color: "#bbbbbb" },
+  { key: "/lqr_debug/steer_cmd_deg", label: "Steer deg", color: "#0fa336" },
+  { key: "/highway/target_speed_kph", label: "ADAS km/h", color: "#f4b400" },
+  { key: "/lqr_debug/ego_speed_kph", label: "Actual km/h", color: "#bbbbbb" },
 ];
 
 function useElementSize() {
@@ -50,6 +51,8 @@ function formatValue(value: number | undefined) {
 export default function TimeSeriesChart() {
   const [active, setActive] = useState("/cross_track_error");
   const series = useTimeSeriesStore((s) => s.series);
+  const liveValues = [useTopicVal("/cross_track_error"), useTopicVal("/lqr_debug/steer_cmd_deg"),
+    useTopicVal("/highway/target_speed_kph"), useTopicVal("/lqr_debug/ego_speed_kph")];
   const { ref: chartRef, size } = useElementSize();
 
   const data: Point[] = series[active] ?? [];
@@ -69,9 +72,8 @@ export default function TimeSeriesChart() {
           </span>
         </div>
         <div className="grid grid-cols-2 2xl:grid-cols-4">
-        {TOPICS.map((t) => {
-          const pts = series[t.key];
-          const last = pts && pts.length > 0 ? pts[pts.length - 1].v : undefined;
+        {TOPICS.map((t, index) => {
+          const last = liveValues[index];
           const isActive = active === t.key;
           return (
             <button

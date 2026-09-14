@@ -2,42 +2,31 @@
 import { create } from "zustand";
 import { config } from "@/lib/config";
 
-const FALLBACK_GATEWAY = "http://127.0.0.1:8000";
-
-function getInitialGateway(): string {
-  return config.apiUrl || FALLBACK_GATEWAY;
+function urls(base: string) {
+  const wsBase = base.replace(/^http/, "ws");
+  return { wsUrl: base ? `${wsBase}/ws` : "", camUrl: base ? `${wsBase}/ws/camera` : "" };
 }
 
-type SettingsState = {
-  gatewayUrl: string;
-  wsUrl: string;
-  camUrl: string;
-  gatewayToken: string;
-};
-
-function withToken(url: string, token: string) {
-  if (!token) return url;
-  const u = new URL(url);
-  u.searchParams.set("token", token);
-  return u.toString();
-}
-
-function deriveUrls(base: string, token: string) {
-  // Normalise base to ws:// scheme before appending paths
-  const wsBase = base.replace(/^https?:\/\//, (m) =>
-    m.startsWith("https") ? "wss://" : "ws://"
-  );
-  const wsUrl  = withToken(config.wsUrl  || `${wsBase}/ws`, token);
-  const camUrl = withToken(config.camUrl || `${wsBase}/ws/camera`, token);
-  return { wsUrl, camUrl };
-}
-
-export const useSettingsStore = create<SettingsState>(() => {
-  const initial = getInitialGateway();
-  const token = config.gatewayToken;
-  return {
-    gatewayUrl: initial,
-    gatewayToken: token,
-    ...deriveUrls(initial, token),
-  };
-});
+export const useSettingsStore = create<{
+  gatewayUrl: string; gatewayToken: string; wsUrl: string; camUrl: string;
+  hydrate: () => void;
+  configure: (base: string, token: string) => void;
+}>((set) => ({
+  gatewayUrl: "", gatewayToken: "", wsUrl: "", camUrl: "",
+  hydrate: () => {
+    const base = localStorage.getItem("monitor.gateway") ?? config.apiUrl;
+    set({ gatewayUrl: base, gatewayToken: sessionStorage.getItem("monitor.token") ?? "", ...urls(base) });
+  },
+  configure: (base, token) => {
+    const u = new URL(base.trim());
+    if (!["http:", "https:"].includes(u.protocol) || u.username || u.password || u.search || u.hash || u.pathname !== "/")
+      throw new Error("Enter a gateway origin, such as https://car.tailnet.ts.net");
+    if (window.location.protocol === "https:" && u.protocol !== "https:")
+      throw new Error("This HTTPS dashboard requires an HTTPS gateway.");
+    if (!/^[A-Za-z0-9_-]{24,}$/.test(token.trim()))
+      throw new Error("Enter the gateway token generated on the vehicle.");
+    localStorage.setItem("monitor.gateway", u.origin);
+    sessionStorage.setItem("monitor.token", token.trim());
+    set({ gatewayUrl: u.origin, gatewayToken: token.trim(), ...urls(u.origin) });
+  },
+}));

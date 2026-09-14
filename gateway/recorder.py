@@ -24,6 +24,7 @@ class Recorder:
         self.lock = Lock()
         self.label: Optional[str] = None
         self.start_time: Optional[float] = None
+        self.last_flush = time.monotonic()
 
     @property
     def is_recording(self) -> bool:
@@ -86,7 +87,7 @@ class Recorder:
         record = {
             "wall_time": f"{time.time():.6f}",
             "topic": topic,
-            **{f"v_{key}": value for key, value in row.items()},
+            "data_json": json.dumps(row, ensure_ascii=False, allow_nan=False),
         }
 
         with self.lock:
@@ -95,7 +96,10 @@ class Recorder:
 
             writer = self._ensure_writer(csv_name, record)
             writer.writerow(record)
-            self.files[csv_name].flush()
+            if time.monotonic() - self.last_flush >= 1.0:
+                for handle in self.files.values():
+                    handle.flush()
+                self.last_flush = time.monotonic()
 
     def status(self) -> Dict[str, Any]:
         if not self.is_recording or self.start_time is None:

@@ -1,176 +1,210 @@
-"""ROS subscriber node running in a background thread."""
-
+"""ROS and camera workers. The gateway never publishes driving commands."""
+import json
+import logging
+import math
+import os
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+import xmlrpc.client
 
-import cv2
-import numpy as np
-import rospy
-import rosgraph
-
-from .encoders import encode
+from .encoders import compose_lidar_transform, encode
 from .throttle import HzThrottle
 from .topics import TOPIC_CATALOG
 
+log = logging.getLogger(__name__)
+
+
+class MasterTransport(xmlrpc.client.Transport):
+    def make_connection(self, host):
+        connection = super().make_connection(host)
+        connection.timeout = 1.0
+        return connection
+
 
 class RosNode:
-    def __init__(self, ws_manager: Any, recorder: Any) -> None:
-        self.ws = ws_manager
-        self.recorder = recorder
+    def __init__(self, ws_manager, recorder):
+        self.ws, self.recorder = ws_manager, recorder
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
         self.throttle = HzThrottle()
-        self.subscribers: List[Any] = []
-        self.thread: Optional[threading.Thread] = None
-        self.stats_lock = threading.Lock()
-        self.topic_stats: Dict[str, Dict[str, Any]] = {
-            topic: {
-                "topic": topic,
-                "type": msg_cls._type,
-                "category": category,
-                "count": 0,
-                "last_seen": None,
-            }
-            for topic, msg_cls, category, _hz in TOPIC_CATALOG
-        }
+        self.ready = False
+        self.error = None
+        self.camera_error = None
+        self.recording_error = None
+        self.camera_seen = None
+        self.lidar_calibration = None
+        self.topic_stats = {t: {'type': ty, 'last_seen': None, 'error': None}
+                            for t, ty, _, _, _ in TOPIC_CATALOG}
+        self.thread = threading.Thread(target=self._run, daemon=True, name='monitor-ros')
+        self.camera_thread = threading.Thread(target=self._camera, daemon=True, name='monitor-camera')
 
-    def start(self) -> None:
-        if self.thread and self.thread.is_alive():
-            return
-
-        self.thread = threading.Thread(target=self._run, daemon=True)
+    def start(self):
         self.thread.start()
+        if os.getenv('CAMERA_SOURCE', 'ipc') != 'off':
+            self.camera_thread.start()
 
-    def _run(self) -> None:
-        rospy.init_node("robo_monitor_gateway", anonymous=True, disable_signals=True)
+    def stop(self):
+        self.stop_event.set()
+        if hasattr(self, 'rospy'):
+            self.rospy.signal_shutdown('gateway stopping')
+        self.thread.join(timeout=2)
+        if self.camera_thread.is_alive():
+            self.camera_thread.join(timeout=2)
 
-        for topic, msg_cls, category, hz in TOPIC_CATALOG:
-            type_name = msg_cls._type
-            callback = self._make_callback(topic, type_name, category, hz)
-            subscriber = rospy.Subscriber(topic, msg_cls, callback, queue_size=2)
-            self.subscribers.append(subscriber)
+    def snapshot(self):
+        now = time.monotonic()
+        with self.lock:
+            topics = {t: {'age_sec': None if s['last_seen'] is None else round(now-s['last_seen'], 2),
+                          'error': s['error']} for t, s in self.topic_stats.items()}
+        return {'ros_ready': self.ready, 'ros_error': self.error,
+                'recording_error': self.recording_error,
+                'ros_worker_alive': self.thread.is_alive(), 'topics': topics,
+                'camera_age_sec': None if self.camera_seen is None else round(now-self.camera_seen, 2),
+                'camera_error': self.camera_error, 'camera_source': os.getenv('CAMERA_SOURCE', 'ipc')}
 
-        rospy.loginfo("robo_monitor_gateway subscribed to %d topics", len(self.subscribers))
-        rospy.spin()
-
-    def snapshot(self) -> Dict[str, Any]:
-        published_topics = get_published_topics()
-        with self.stats_lock:
-            topics = [
-                {
-                    **stat,
-                    "published": stat["topic"] in published_topics,
-                    "age_sec": None
-                    if stat["last_seen"] is None
-                    else max(0.0, time.time() - stat["last_seen"]),
-                }
-                for stat in self.topic_stats.values()
-            ]
-
-        return {
-            "subscribed": len(self.subscribers),
-            "topics": topics,
-        }
-
-    def _mark_seen(self, topic: str) -> None:
-        with self.stats_lock:
-            stat = self.topic_stats.get(topic)
-            if stat is None:
+    def _run(self):
+        try:
+            import rospy
+            import roslib.message
+            import tf2_ros
+            self.rospy = rospy
+            uri = os.getenv('ROS_MASTER_URI', 'http://127.0.0.1:11311')
+            master = xmlrpc.client.ServerProxy(uri, transport=MasterTransport())
+            # Start before roscore without pretending ROS is ready.
+            while not self.stop_event.is_set():
+                try:
+                    code, _, pid = master.getPid('/robo_monitor_gateway')
+                    if code == 1:
+                        break
+                except (OSError, xmlrpc.client.Error):
+                    pass
+                self.stop_event.wait(1)
+            if self.stop_event.is_set():
                 return
-            stat["count"] += 1
-            stat["last_seen"] = time.time()
+            rospy.init_node('robo_monitor_gateway', anonymous=False, disable_signals=True)
+            self.tf = tf2_ros.Buffer(cache_time=rospy.Duration(10))
+            self.tf_listener = tf2_ros.TransformListener(self.tf)
+            subscribers = []
+            for topic, type_name, category, hz, ttl in TOPIC_CATALOG:
+                cls = roslib.message.get_message_class(type_name)
+                if cls is None:
+                    raise RuntimeError('Missing ROS message %s; source catkin_ws/devel/setup.bash' % type_name)
+                subscribers.append(rospy.Subscriber(topic, cls,
+                    self._callback(topic, type_name, category, hz, ttl), queue_size=1))
+            self.ready = True
+            while not self.stop_event.wait(1) and not rospy.is_shutdown():
+                code, _, new_pid = master.getPid('/robo_monitor_gateway')
+                if code != 1 or new_pid != pid:
+                    raise RuntimeError('ROS master changed; service restart required')
+        except Exception as exc:
+            self.error = str(exc)
+            log.exception('ROS worker stopped')
+        finally:
+            self.ready = False
 
-    def _make_callback(
-        self,
-        topic: str,
-        type_name: str,
-        category: str,
-        hz: float,
-    ) -> Callable[[Any], None]:
-        if category == "camera":
-            return self._make_camera_callback(topic, hz)
-
-        def callback(msg: Any) -> None:
-            self._mark_seen(topic)
-
-            try:
-                self.recorder.write(topic, type_name, category, msg)
-            except Exception as exc:
-                rospy.logwarn_throttle(5.0, "recorder write failed for %s: %s", topic, exc)
-
+    def _callback(self, topic, type_name, category, hz, ttl):
+        def callback(msg):
+            with self.lock:
+                self.topic_stats[topic]['last_seen'] = time.monotonic()
             if not self.throttle.allow(topic, hz):
                 return
-
             try:
-                payload = encode(msg, type_name)
+                payload = encode(msg, type_name, topic=topic,
+                    map_frame=os.getenv('MAP_FRAME', 'map'),
+                    lookup=self._lookup)
+                # Reject invalid geometry; never replace failed TF with identity/latest TF.
+                json.dumps(payload, allow_nan=False)
+                header = getattr(msg, 'header', None)
+                stamp = header.stamp.to_sec() if header is not None else None
+                age = max(0.0, self.rospy.Time.now().to_sec()-stamp) if stamp and ttl else 0.0
+                self.ws.broadcast_text_threadsafe({'topic': topic, 'category': category,
+                    'stamp': time.time(), 'source_stamp': stamp, 'source_age_sec': age,
+                    'ttl': ttl, 'data': payload})
+                try:
+                    self.recorder.write(topic, type_name, category, msg)
+                    self.recording_error = None
+                except Exception as exc:
+                    self.recording_error = str(exc)[:240]
+                    self.rospy.logwarn_throttle(5, 'monitor recorder: %s', exc)
+                with self.lock:
+                    self.topic_stats[topic]['error'] = None
             except Exception as exc:
-                rospy.logwarn_throttle(5.0, "encode failed for %s: %s", topic, exc)
-                return
-
-            envelope = {
-                "topic": topic,
-                "category": category,
-                "stamp": time.time(),
-                "data": payload,
-            }
-            self.ws.broadcast_text_threadsafe(envelope)
-
+                self.ws.invalidate(topic)
+                with self.lock:
+                    self.topic_stats[topic]['error'] = str(exc)[:240]
+                self.rospy.logwarn_throttle(5, 'monitor %s: %s', topic, exc)
         return callback
 
-    def _make_camera_callback(self, topic: str, hz: float) -> Callable[[Any], None]:
-        def callback(msg: Any) -> None:
-            self._mark_seen(topic)
+    def _lookup(self, target, source, stamp):
+        mode = os.getenv('LIDAR_TRANSFORM_SOURCE', 'planner_params')
+        if mode not in ('planner_params', 'tf'):
+            raise ValueError('LIDAR_TRANSFORM_SOURCE must be planner_params or tf')
+        if source == os.getenv('LIDAR_FRAME', 'velodyne') and mode == 'planner_params':
+            if self.lidar_calibration is None:
+                prefix = os.getenv('LIDAR_PARAM_PREFIX', '/modular_lattice_planner_v1/perception')
+                values = [float(self.rospy.get_param(prefix+'/'+key)) for key in
+                          ('lidar_to_base_x', 'lidar_to_base_y', 'lidar_to_base_yaw_deg')]
+                if not all(math.isfinite(v) for v in values):
+                    raise ValueError('invalid planner LiDAR calibration')
+                self.lidar_calibration = values
+            parent = self.tf.lookup_transform(target, 'base_link', stamp, self.rospy.Duration(0.03)).transform
+            x, y, degrees = self.lidar_calibration
+            return compose_lidar_transform(parent, x, y, math.radians(degrees))
+        return self.tf.lookup_transform(target, source, stamp, self.rospy.Duration(0.03)).transform
 
-            if not self.throttle.allow(topic, hz):
-                return
-
+    def _camera(self):
+        try:
+            import cv2
+            import numpy as np
+            import zmq
+            cv2.setNumThreads(1)
+            source = os.getenv('CAMERA_SOURCE', 'ipc')
+            if source != 'ipc':
+                raise ValueError('CAMERA_SOURCE must be ipc or off')
+            topic = os.getenv('CAMERA_TOPIC', 'camera/top')
+            socket = zmq.Context.instance().socket(zmq.SUB)
+            socket.setsockopt(zmq.RCVHWM, 2)
+            socket.setsockopt(zmq.LINGER, 0)
+            socket.setsockopt_string(zmq.SUBSCRIBE, topic)
+            socket.connect(os.getenv('CAMERA_ENDPOINT', 'ipc:///tmp/morai_udp_bridge.ipc'))
+            last_stamp = None
             try:
-                cv_image = image_msg_to_bgr(msg)
-                ok, buffer = cv2.imencode(
-                    ".jpg",
-                    cv_image,
-                    [int(cv2.IMWRITE_JPEG_QUALITY), 70],
-                )
-                if not ok:
-                    return
-                self.ws.broadcast_binary_threadsafe(buffer.tobytes())
-            except Exception as exc:
-                rospy.logwarn_throttle(5.0, "camera callback failed for %s: %s", topic, exc)
-
-        return callback
-
-
-def image_msg_to_bgr(msg: Any) -> Any:
-    """Convert common sensor_msgs/Image encodings to an OpenCV BGR image."""
-    encoding = msg.encoding.lower()
-    height = int(msg.height)
-    width = int(msg.width)
-    step = int(msg.step)
-    raw = np.frombuffer(msg.data, dtype=np.uint8)
-
-    if encoding in ("bgr8", "rgb8"):
-        image = raw.reshape((height, step // 3, 3))[:, :width, :]
-        if encoding == "rgb8":
-            return cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-        return image
-
-    if encoding in ("bgra8", "rgba8"):
-        image = raw.reshape((height, step // 4, 4))[:, :width, :]
-        code = cv2.COLOR_RGBA2BGR if encoding == "rgba8" else cv2.COLOR_BGRA2BGR
-        return cv2.cvtColor(image, code)
-
-    if encoding in ("mono8", "8uc1"):
-        image = raw.reshape((height, step))[:, :width]
-        return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
-
-    if encoding == "8uc3":
-        return raw.reshape((height, step // 3, 3))[:, :width, :]
-
-    raise ValueError(f"Unsupported camera encoding: {msg.encoding}")
-
-
-def get_published_topics() -> set:
-    try:
-        master = rosgraph.Master("/robo_monitor_gateway")
-        return {topic for topic, _type_name in master.getPublishedTopics("")}
-    except Exception:
-        return set()
+                while not self.stop_event.wait(0.2):
+                    parts = None
+                    # Bounded drain even if a publisher is faster than the consumer.
+                    for _ in range(16):
+                        if not socket.poll(0):
+                            break
+                        parts = socket.recv_multipart()
+                    if parts is None:
+                        continue
+                    self.camera_seen = time.monotonic()
+                    if not self.ws.has_camera_clients():
+                        continue
+                    try:
+                        name, metadata, jpeg = parts
+                        header = json.loads(metadata)
+                        if name.decode() != topic or header['kind'] != 'camera':
+                            continue
+                        stamp = header['timestamp_ns']
+                        if stamp == last_stamp:
+                            continue
+                        last_stamp = stamp
+                        image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+                        if image is None:
+                            raise ValueError('invalid camera JPEG')
+                        h, w = image.shape[:2]
+                        if max(w, h) > 640:
+                            scale = 640 / max(w, h)
+                            image = cv2.resize(image, (round(w*scale), round(h*scale)), interpolation=cv2.INTER_AREA)
+                        ok, buf = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 60])
+                        if ok:
+                            self.ws.broadcast_binary_threadsafe(buf.tobytes())
+                            self.camera_error = None
+                    except Exception as exc:
+                        self.camera_error = str(exc)[:240]
+            finally:
+                socket.close()
+        except Exception as exc:
+            self.camera_error = str(exc)[:240]
+            log.exception('Camera unavailable; telemetry continues')

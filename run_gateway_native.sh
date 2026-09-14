@@ -1,40 +1,17 @@
 #!/usr/bin/env bash
-set -euo pipefail
-
+set -eo pipefail
 cd "$(dirname "$0")"
-
-if [[ -f /opt/ros/noetic/setup.bash ]]; then
-  # shellcheck disable=SC1091
-  source /opt/ros/noetic/setup.bash
-else
-  echo "ROS Noetic setup not found at /opt/ros/noetic/setup.bash" >&2
-  exit 1
-fi
-
-if [[ -n "${ROS_WORKSPACE_SETUP:-}" ]]; then
-  # shellcheck disable=SC1090
-  source "$ROS_WORKSPACE_SETUP"
-fi
-
-if [[ -f .env ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source .env
-  set +a
-fi
-
-export GATEWAY_HOST="${GATEWAY_HOST:-0.0.0.0}"
-export GATEWAY_PORT="${GATEWAY_PORT:-8000}"
-export RECORDINGS_DIR="${RECORDINGS_DIR:-./recordings}"
-
+set -a
+source .env
+set +a
+source /opt/ros/noetic/setup.bash
+source "${ROS_WORKSPACE_SETUP:?Set ROS_WORKSPACE_SETUP in .env}"
+export GATEWAY_HOST=127.0.0.1
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export RECORDINGS_DIR="${RECORDINGS_DIR:-$PWD/recordings}"
 mkdir -p "$RECORDINGS_DIR"
-
-echo "ROS_MASTER_URI=${ROS_MASTER_URI:-}"
-echo "ROS_IP=${ROS_IP:-}"
-echo "Gateway listening on ${GATEWAY_HOST}:${GATEWAY_PORT}"
-echo "Recordings: ${RECORDINGS_DIR}"
-
-exec python3 -m uvicorn gateway.main:app \
-  --host "$GATEWAY_HOST" \
-  --port "$GATEWAY_PORT" \
-  --ws-ping-interval 20
+exec .venv/bin/python -m uvicorn gateway.main:app \
+  --host 127.0.0.1 --port 8000 --workers 1 \
+  --ws-ping-interval 10 --ws-ping-timeout 10 --ws-max-queue 2 \
+  --ws-max-size 4096 --timeout-keep-alive 5 --no-access-log

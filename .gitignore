@@ -4,3 +4,8 @@ __pycache__/
 *.py[cod]
 .next/
 ui/.next/
+.venv/
+node_modules/
+ui/out/
+ui/tsconfig.tsbuildinfo
+.test-results/
