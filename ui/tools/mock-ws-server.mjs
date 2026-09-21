@@ -31,7 +31,7 @@ const sockets=new WebSocketServer({server});
 const image=Buffer.alloc(320*180*4);
 for(let i=0;i<image.length;i+=4) {image[i]=60;image[i+1]=100+(i%100);image[i+2]=130;image[i+3]=255;}
 const frame=jpeg.encode({width:320,height:180,data:image},60).data;
-const route=(offset=0) => ({frame_id:'map',n:180,poses:Array.from({length:180},(_,i)=>({x:302000+i,y:4124000+offset+Math.sin(i/40)}))});
+const route=(offset=0) => ({frame_id:'utm',n:180,poses:Array.from({length:180},(_,i)=>({x:302000+i,y:4124000+offset+Math.sin(i/40)}))});
 sockets.on('connection',(ws,req) => {
   if(!(req.headers['sec-websocket-protocol'] ?? '').split(',').map(s=>s.trim()).includes('auth.'+TOKEN)) {ws.close(1008);return;}
   let first=true;
@@ -44,31 +44,42 @@ sockets.on('connection',(ws,req) => {
     if(echo===null)return;
     const t=(Date.now()-started)/1000;
     const topics=[];
-    const put=(topic,data,category='highway',ttl=1)=>{
+    const put=(topic,data,category='decision',ttl=2)=>{
       const env={topic,data,category,ttl,stamp:Date.now()/1000};topics.push(env);latest[topic]=env;
     };
     if(first) {
       put('/global_path1',route(),'paths',null);
       put('/global_path2',route(-3.5),'paths',null);
-      for(let i=1;i<=4;i++)put(`/highway/lane${i}_centerline`,route(-(i-1)*3.5),'paths',null);
+      put('/monitoring/gpp/path1_file',{data:'global_path1.txt'},'config',null);
+      put('/monitoring/gpp/path2_file',{data:'global_path2.txt'},'config',null);
+      put('/monitoring/gpp/region_id',{data:'TEST_REGION'},'config',null);
+      put('/monitoring/gpp/frame_id',{data:'utm'},'config',null);
       first=false;
     }
     for(const [topic,value] of Object.entries({
-      '/state':'highway','/moving_obs':'follow:70','/lattice/decision':'module=highway_adas valid=1',
-      '/highway/region':'HW_MAIN','/highway/lane_change_state':'CHECK_GAP','/highway/current_lane':3,
-      '/highway/target_lane':2,'/highway/longitudinal_mode':'FOLLOW','/highway/safety_action':'NONE',
-      '/highway/front_gap':35,'/highway/rear_gap':48,'/highway/target_speed_kph':70,
-      '/highway/diagnostics':'Waiting for rear TTC confirmation','/traffic_light_state':'go',
-      '/lqr_debug/ego_speed_kph':68+Math.sin(t),'/lqr_debug/steer_cmd_deg':Math.sin(t)*2,
-      '/cross_track_error':0.1,'/heading_error':0.01,'/lqr_debug/speed_preview_curvature':0.002,
+      '/region':'STRAIGHT','/decision':'FOLLOW_PATH','/monitoring/gpp/region':'STRAIGHT',
+      '/monitoring/gpp/decision':'PATH_1','/monitoring/gpp/estop_decision':'CLEAR',
+      '/monitoring/gpp/current_path':1,'/monitoring/gpp/selected_path':1,
+      '/monitoring/gpp/front_obstacle':false,'/monitoring/gpp/side_obstacle':false,
+      '/monitoring/gpp/camera_stop_active':false,'/monitoring/gpp/lane_change_active':false,
+      '/monitoring/gpp/curve_transition_active':false,'/monitoring/gpp/warning_hold_active':false,
+      '/monitoring/gpp/obstacle_one_role':'NONE','/monitoring/gpp/obstacle_two_role':'NONE',
+      '/monitoring/gpp/path1_valid':true,'/monitoring/gpp/path2_valid':true,
+      '/monitoring/gpp/local_path1_points':180,'/monitoring/gpp/local_path2_points':180,
+      '/monitoring/gpp/global_path1_points':180,'/monitoring/gpp/global_path2_points':180,
+      '/monitoring/gpp/path1_nearest_distance':0.12,'/monitoring/gpp/path2_nearest_distance':3.4,
+      '/monitoring/gpp/overlap_lock':false,'/monitoring/gpp/overlap_separation':3.5,
+      '/target_vel':70,'/current_vel_print':68+Math.sin(t),'/steer_deg':Math.sin(t)*2,
+      '/cross_track_error':0.1,'/heading_error':0.01,'/curvature':0.002,
+      '/rmse':0.08,'/penalty':0,
     }))put(topic,{data:value});
-    put('/highway/front_ttc',{data:null,nonfinite:'inf'});
-    put('/highway/rear_ttc',{data:6,nonfinite:null});
+    put('/monitoring/gpp/obstacle_one_position',{x:302060,y:4124000,z:0},'obstacles');
+    put('/monitoring/gpp/obstacle_two_position',{x:302080,y:4123996,z:0},'obstacles');
+    put('/monitoring/gpp/representative_obstacle_position',{x:302060,y:4124000,z:0},'obstacles');
     put('/selected_path',route(-7),'paths');
     put('/local_path1',route(-7),'paths');
-    put('/odometry/filtered',{frame_id:'map',x:302020+t%50,y:4123993,yaw:0},'pose');
-    put('/ctrl_cmd',{accel:0.1,brake:0,mode:1,steering_rad:0.1,velocity_kph:null},'control');
-    put('/objects',{frame_id:'map',sensor_healthy:true,total:1,objects:[{id:0,class_name:'car',x:302060,y:4123993,predicted:false}]},'obstacles');
+    put('/local_path2',route(-10.5),'paths');
+    put('/gps_utm_odom',{frame_id:'utm',x:302020+t%50,y:4123993,yaw:0},'pose',1);
     ws.send(JSON.stringify({type:'batch',echo_ms:echo,topics,ages:Object.fromEntries(Object.keys(latest).map(k=>[k,0])),health:{ros_ready:true,topics:{},camera_age_sec:0}}));
   },200);
   ws.on('close',()=>clearInterval(timer));

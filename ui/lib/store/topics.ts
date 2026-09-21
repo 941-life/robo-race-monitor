@@ -11,7 +11,13 @@ export type Health = {
   recording_error?: string | null;
 };
 export type Batch = { type: "batch"; topics: Envelope[]; ages: Record<string, number>; health: Health; echo_ms?: number | null };
-const SERIES = new Set(["/cross_track_error", "/lqr_debug/steer_cmd_deg", "/highway/target_speed_kph", "/lqr_debug/ego_speed_kph"]);
+const SERIES = new Set([
+  "/cross_track_error",
+  "/steer_deg",
+  "/target_vel",
+  "/current_vel_print",
+  "/curvature",
+]);
 type State = {
   status: WsStatus; latest: Record<string, Envelope>; ages: Record<string, number>;
   health: Health; now: number; lastBatchAt: number;

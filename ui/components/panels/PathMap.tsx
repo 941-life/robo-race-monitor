@@ -2,11 +2,10 @@
 import type { ReactNode } from "react";
 import { useMemo, useState } from "react";
 import { useTopic } from "@/lib/store/topics";
-import type { Objects } from "./ObstaclePanel";
 import { LocateFixed, Maximize2, ZoomIn, ZoomOut } from "lucide-react";
 
 type Pose2D = { x: number; y: number };
-type PathMsg = { poses: Pose2D[]; n: number; frame_id: string };
+type PathMsg = { poses: Pose2D[]; n: number };
 type OdomMsg = { x: number; y: number; yaw: number };
 type ViewState = {
   minX: number;
@@ -88,14 +87,9 @@ export default function PathMap() {
   const lp1 = useTopic<PathMsg>("/local_path1");
   const lp2 = useTopic<PathMsg>("/local_path2");
   const sel = useTopic<PathMsg>("/selected_path");
-  const odom = useTopic<OdomMsg>("/odometry/filtered");
-  const currentPath = useTopic<{ data: number }>("/highway/current_lane")?.data;
-  const selectedPath = useTopic<{ data: number }>("/highway/target_lane")?.data;
-  const lane1 = useTopic<PathMsg>("/highway/lane1_centerline");
-  const lane2 = useTopic<PathMsg>("/highway/lane2_centerline");
-  const lane3 = useTopic<PathMsg>("/highway/lane3_centerline");
-  const lane4 = useTopic<PathMsg>("/highway/lane4_centerline");
-  const objects = useTopic<Objects>("/objects");
+  const odom = useTopic<OdomMsg>("/gps_utm_odom");
+  const currentPath = useTopic<{ data: number }>("/monitoring/gpp/current_path")?.data;
+  const selectedPath = useTopic<{ data: number }>("/monitoring/gpp/selected_path")?.data;
 
   const [zoom, setZoom] = useState(1);
   const [followVehicle, setFollowVehicle] = useState(true);
@@ -117,7 +111,7 @@ export default function PathMap() {
     return all.length > 0 ? getBounds(all) : makeView(0, 0, 100, 60);
   }, [followVehicle, gp1Poses, gp2Poses, lp1Poses, lp2Poses, selectedPoses, vehicle, zoom]);
 
-  const hasData = gp1Poses.length > 0 || gp2Poses.length > 0 || selectedPoses.length > 0 || !!vehicle;
+  const hasData = gp1Poses.length > 0 || gp2Poses.length > 0;
   const p1Label = pathLabelPosition(gp1Poses, view.flipY);
   const p2Label = pathLabelPosition(gp2Poses, view.flipY);
 
@@ -129,8 +123,8 @@ export default function PathMap() {
             Path Map
           </span>
           <div className="flex items-center gap-1">
-            <PathBadge label="Lane" value={currentPath} />
-            <PathBadge label="Target" value={selectedPath} active={currentPath === selectedPath} />
+            <PathBadge label="Cur" value={currentPath} />
+            <PathBadge label="Sel" value={selectedPath} active={currentPath === selectedPath} />
           </div>
         </div>
 
@@ -175,8 +169,6 @@ export default function PathMap() {
             <PathLine poses={lp1Poses} flipY={view.flipY} color={PATH_COLORS.local} width={0.38} dash="1.2 1.2" opacity={0.7} />
             <PathLine poses={lp2Poses} flipY={view.flipY} color={PATH_COLORS.local} width={0.38} dash="1.2 1.2" opacity={0.7} />
             <PathLine poses={selectedPoses} flipY={view.flipY} color={PATH_COLORS.selected} width={1.4} glow />
-            {[lane1,lane2,lane3,lane4].map((lane,i) => <PathLine key={i} poses={cleanPoses(lane?.poses)} flipY={view.flipY} color={["#f4b400","#4ade80","#38bdf8","#f472b6"][i]} width={0.35} dash="1 1" opacity={0.6}/>)}
-            {objects?.objects.filter(isPose).map((o,i) => <circle key={i} cx={o.x} cy={view.flipY-o.y} r={0.8} fill={o.predicted ? "#f4b400" : "#e22718"}/>) }
 
             {p1Label && <PathText x={p1Label.x} y={p1Label.y} color={PATH_COLORS.p1} label="P1" />}
             {p2Label && <PathText x={p2Label.x} y={p2Label.y} color={PATH_COLORS.p2} label="P2" />}
@@ -260,7 +252,7 @@ function PathBadge({ label, value, active }: { label: string; value: number | un
         color: active ? PATH_COLORS.selected : color,
       }}
     >
-      {label} {value !== undefined ? `L${value}` : "??"}
+      {label} {value !== undefined ? `P${value}` : "??"}
     </span>
   );
 }

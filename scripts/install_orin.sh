@@ -13,13 +13,13 @@ SETUP=${ROS_WORKSPACE_SETUP:-$HOME/catkin_ws/devel/setup.bash}
 test -f "$SETUP" || { echo "Missing catkin setup: $SETUP" >&2; exit 1; }
 command -v tailscale >/dev/null || { echo 'Install and sign in to Tailscale on this Orin first.' >&2; exit 1; }
 sudo apt-get update
-sudo apt-get install -y python3-venv python3-pip python3-numpy python3-opencv ros-noetic-tf2-ros
+sudo apt-get install -y python3-venv python3-pip python3-numpy python3-opencv
 python3 -m venv --system-site-packages .venv
 PIP_CONFIG_FILE=/dev/null PIP_EXTRA_INDEX_URL= .venv/bin/python -m pip install --index-url https://pypi.org/simple --only-binary=:all: -r requirements.txt
 if [[ ! -f .env ]]; then
   umask 077
   TOKEN=$(.venv/bin/python -c 'import secrets; print(secrets.token_urlsafe(32))')
-  printf 'ROS_WORKSPACE_SETUP="%s"\nROS_MASTER_URI=http://127.0.0.1:11311\nALLOWED_ORIGINS=%s\nGATEWAY_TOKEN=%s\nMAP_FRAME=map\nLIDAR_TRANSFORM_SOURCE=planner_params\nLIDAR_PARAM_PREFIX=/modular_lattice_planner_v1/perception\nLIDAR_FRAME=velodyne\nCAMERA_SOURCE=ipc\nCAMERA_TOPIC=camera/top\nCAMERA_ENDPOINT=ipc:///tmp/morai_udp_bridge.ipc\n' "$SETUP" "$ORIGIN" "$TOKEN" > .env
+  printf 'ROS_WORKSPACE_SETUP="%s"\nROS_MASTER_URI=http://127.0.0.1:11311\nALLOWED_ORIGINS=%s\nGATEWAY_TOKEN=%s\n' "$SETUP" "$ORIGIN" "$TOKEN" > .env
 else
   echo 'Preserving existing .env. Confirm ALLOWED_ORIGINS includes your Vercel URL.'
 fi
@@ -28,10 +28,10 @@ set +u
 source /opt/ros/noetic/setup.bash
 source "$SETUP"
 set -u
-.venv/bin/python -c 'import rospy, tf2_ros, cv2, zmq; from gadis_perception_msgs.msg import ObjectArray; from morai_msgs.msg import CtrlCmd'
+.venv/bin/python -c 'import rospy, cv2, numpy; from geometry_msgs.msg import Point; from nav_msgs.msg import Odometry, Path; from sensor_msgs.msg import Image; from std_msgs.msg import Bool, Float32, Float64, Int32, String'
 sudo tee /etc/systemd/system/robo-monitor.service >/dev/null <<EOF
 [Unit]
-Description=GADIS read-only ROS monitoring gateway
+Description=Read-only ROS race monitoring gateway
 After=network-online.target tailscaled.service
 Wants=network-online.target tailscaled.service
 StartLimitIntervalSec=0
@@ -51,7 +51,6 @@ Nice=10
 MemoryMax=1G
 NoNewPrivileges=true
 UMask=0077
-# Do not enable PrivateTmp: the MORAI camera IPC is in /tmp.
 
 [Install]
 WantedBy=multi-user.target

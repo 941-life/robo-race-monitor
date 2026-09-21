@@ -5,8 +5,9 @@ import tempfile
 import unittest
 from types import SimpleNamespace as NS
 
-from gateway.encoders import compose_lidar_transform, encode, transform_point
+from gateway.encoders import encode
 from gateway.recorder import Recorder
+from gateway.topics import TOPIC_CATALOG
 from gateway.ws_manager import WSManager
 
 
@@ -14,23 +15,19 @@ def header(frame='base_link', stamp=10):
     return NS(frame_id=frame, stamp=NS(to_sec=lambda: stamp))
 
 
-def path(count, z=0):
-    return NS(header=header(), poses=[NS(pose=NS(position=NS(x=i,y=0,z=z))) for i in range(count)])
+def path(count):
+    return NS(header=header('utm'), poses=[NS(pose=NS(position=NS(x=i,y=i+1,z=0))) for i in range(count)])
 
 
 class EncodingTests(unittest.TestCase):
-    def test_planner_lidar_extrinsic_composition(self):
-        parent=NS(translation=NS(x=1000,y=2000,z=0),rotation=NS(x=0,y=0,z=math.sin(math.pi/4),w=math.cos(math.pi/4)))
-        combined=compose_lidar_transform(parent,1.144,0,math.pi/2)
-        self.assertEqual(transform_point(NS(x=10,y=0,z=0),combined),{'x':990,'y':2001.144})
-
-    def test_missing_planner_extrinsic_is_error(self):
-        from gateway.ros_node import RosNode
-        node=RosNode(WSManager(),None)
-        def missing(name): raise KeyError(name)
-        node.rospy=NS(get_param=missing)
-        with self.assertRaises(KeyError): node._lookup('map','velodyne',header().stamp)
-        self.assertIsNone(node.lidar_calibration)
+    def test_original_topic_contract(self):
+        topics = {entry[0] for entry in TOPIC_CATALOG}
+        self.assertIn('/monitoring/gpp/current_path', topics)
+        self.assertIn('/gps_utm_odom', topics)
+        self.assertIn('/traffic_cam/image_raw', topics)
+        self.assertNotIn('/highway/region', topics)
+        self.assertNotIn('/objects', topics)
+        self.assertNotIn('/ctrl_cmd', topics)
 
     def test_inf_nan(self):
         for value, label in [(math.inf,'inf'), (-math.inf,'-inf'), (math.nan,'nan')]:
@@ -38,47 +35,41 @@ class EncodingTests(unittest.TestCase):
             self.assertEqual(encoded, {'data':None,'nonfinite':label})
             json.dumps(encoded, allow_nan=False)
 
-    def test_transform_at_stamp_and_decimation(self):
-        called=[]
-        def lookup(target,source,stamp):
-            called.append((target,source,stamp.to_sec()))
-            return NS(translation=NS(x=302000,y=4124000,z=0),
-                      rotation=NS(x=0,y=0,z=math.sin(math.pi/4),w=math.cos(math.pi/4)))
-        result=encode(path(1001),'nav_msgs/Path',lookup=lookup,max_points=100)
-        self.assertEqual(called,[('map','base_link',10)])
-        self.assertEqual(result['frame_id'],'map')
+    def test_path_coordinates_are_unchanged_and_decimated(self):
+        result=encode(path(1001),'nav_msgs/Path',max_points=100)
+        self.assertEqual(result['frame_id'],'utm')
         self.assertEqual(len(result['poses']),100)
-        self.assertEqual(result['poses'][0],{'x':302000,'y':4124000})
-        self.assertEqual(result['poses'][-1],{'x':302000,'y':4125000})
+        self.assertEqual(result['poses'][0],{'x':0.0,'y':1.0})
+        self.assertEqual(result['poses'][-1],{'x':1000.0,'y':1001.0})
         self.assertEqual(result['n'],1001)
 
-    def test_no_tf_fallback(self):
-        with self.assertRaises(ValueError): encode(path(2),'nav_msgs/Path')
-        def missing(*args): raise RuntimeError('TF not available')
-        with self.assertRaises(RuntimeError): encode(path(2),'nav_msgs/Path',lookup=missing)
+    def test_original_point_payload(self):
+        self.assertEqual(
+            encode(NS(x=1.5, y=-2.0, z=0.25), 'geometry_msgs/Point'),
+            {'x': 1.5, 'y': -2.0, 'z': 0.25},
+        )
 
-    def test_speed_is_not_altitude(self):
-        transform=NS(translation=NS(x=0,y=0,z=0),rotation=NS(x=0,y=math.sin(0.1),z=0,w=math.cos(0.1)))
-        result=encode(path(2,90),'nav_msgs/Path',lookup=lambda *a:transform,topic='/highway/selected_path_with_speed')
-        self.assertEqual(result['poses'][0],{'x':0,'y':0,'speed_kph':90})
-
-    def test_control_type1_unused_speed(self):
-        msg=NS(longlCmdType=1,accel=0.2,brake=0,steering=0.1,velocity=0)
-        self.assertIsNone(encode(msg,'morai_msgs/CtrlCmd')['velocity_kph'])
-
-    def test_latched_map_path(self):
-        msg=path(3);msg.header=header('map',0)
-        self.assertEqual(encode(msg,'nav_msgs/Path')['n'],3)
+    def test_odometry_keeps_published_frame(self):
+        msg = NS(
+            header=header('utm'),
+            pose=NS(pose=NS(
+                position=NS(x=302000.0, y=4124000.0),
+                orientation=NS(x=0.0, y=0.0, z=0.0, w=1.0),
+            )),
+        )
+        self.assertEqual(encode(msg, 'nav_msgs/Odometry'), {
+            'x': 302000.0, 'y': 4124000.0, 'yaw': 0.0, 'frame_id': 'utm',
+        })
 
     def test_recorder_heterogeneous_schema(self):
         with tempfile.TemporaryDirectory() as directory:
             r=Recorder(directory);r.start()
             r.write('/number','std_msgs/Float64','control',NS(data=1.5))
-            r.write('/ctrl','morai_msgs/CtrlCmd','control',NS(longlCmdType=1,accel=0.2,brake=0.5,steering=0,velocity=0))
+            r.write('/point','geometry_msgs/Point','control',NS(x=1.0,y=2.0,z=3.0))
             target=r.session_dir/'control.csv';r.stop()
             import csv
             with target.open() as f: rows=list(csv.DictReader(f))
-            self.assertEqual(json.loads(rows[1]['data_json'])['brake'],0.5)
+            self.assertEqual(json.loads(rows[1]['data_json'])['z'],3.0)
 
 
 class Socket:
